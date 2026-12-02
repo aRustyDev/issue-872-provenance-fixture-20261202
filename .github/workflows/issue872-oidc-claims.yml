@@ -1,0 +1,145 @@
+name: Fixture OIDC claim characterization
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  claim_mapping:
+    if: >-
+      vars.ISSUE872_CLAIMS_ENABLED == 'true' &&
+      ((github.event_name == 'push' && github.event.before == vars.ISSUE872_CLAIMS_BASE_SHA) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.id == github.event.repository.id &&
+        format('{0}', github.event.number) == vars.ISSUE872_CLAIMS_PR &&
+        github.event.pull_request.head.sha == vars.ISSUE872_CLAIMS_HEAD_SHA))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    env:
+      ISSUE872_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      ISSUE872_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Characterize allowlisted claims without exporting the token
+        env:
+          ISSUE872_CHECK_RUN_ID: ${{ job.check_run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYCODE'
+          """Unverified synthetic GitHub OIDC claim characterization, never authorization."""
+          import base64
+          import json
+          import os
+          import re
+          from urllib import parse, request
+
+
+          class Denied(ValueError):
+              pass
+
+
+          class NoRedirect(request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          FIELDS = ('repository_id', 'repository_owner_id', 'run_id', 'run_attempt', 'sha',
+                    'ref', 'event_name', 'workflow_ref', 'workflow_sha', 'job_workflow_ref',
+                    'job_workflow_sha', 'runner_environment', 'check_run_id')
+          AUDIENCE = 'urn:issue872:fixture-oidc-claim-characterization:v1'
+
+
+          def unique(pairs):
+              out = {}
+              for key, value in pairs:
+                  if key in out:
+                      raise Denied('duplicate key')
+                  out[key] = value
+              return out
+
+
+          def endpoint(raw):
+              if type(raw) is not str or len(raw) > 8192:
+                  raise Denied('invalid endpoint')
+              value = parse.urlsplit(raw)
+              host = value.hostname
+              if (value.scheme != 'https' or host != 'pipelines.actions.githubusercontent.com'
+                      or value.username is not None or value.password is not None or value.port not in (None, 443)
+                      or value.fragment or not value.path.startswith('/') or 'audience' in dict(parse.parse_qsl(value.query))):
+                  raise Denied('invalid endpoint')
+              return raw + ('&' if value.query else '?') + parse.urlencode({'audience': AUDIENCE})
+
+
+          def safe(value):
+              if type(value) is int:
+                  value = str(value)
+              if type(value) is not str or not 0 < len(value) <= 512 or not re.fullmatch(r'[A-Za-z0-9_.:/@-]+', value):
+                  raise Denied('invalid field')
+              return value
+
+
+          def decode(token):
+              if type(token) is not str or len(token) > 32768:
+                  raise Denied('invalid token')
+              parts = token.split('.')
+              if len(parts) != 3 or any(not part for part in parts):
+                  raise Denied('invalid token')
+              raw = base64.b64decode(parts[1] + '=' * (-len(parts[1]) % 4), altchars=b'-_', validate=True)
+              data = json.loads(raw.decode('utf-8'), object_pairs_hook=unique,
+                                parse_constant=lambda _: (_ for _ in ()).throw(Denied('invalid json')))
+              if type(data) is not dict:
+                  raise Denied('invalid payload')
+              return {key: safe(data[key]) for key in FIELDS if key in data}
+
+
+          def collect(environment, opener):
+              url = endpoint(environment['ACTIONS_ID_TOKEN_REQUEST_URL'])
+              credential = environment['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
+              if type(credential) is not str or not 0 < len(credential) <= 16384 or not re.fullmatch(r'[\x21-\x7e]+', credential):
+                  raise Denied('invalid credential')
+              req = request.Request(url, method='GET', headers={'Authorization': 'Bearer ' + credential,
+                                                                'Accept': 'application/json'})
+              with opener.open(req, timeout=10) as response:
+                  if response.status != 200:
+                      raise Denied('request failed')
+                  body = response.read(65537)
+              if not 0 < len(body) <= 65536:
+                  raise Denied('invalid response')
+              result = json.loads(body.decode('utf-8'), object_pairs_hook=unique,
+                                  parse_constant=lambda _: (_ for _ in ()).throw(Denied('invalid json')))
+              if type(result) is not dict or type(result.get('value')) is not str:
+                  raise Denied('invalid response')
+              claims = decode(result['value'])
+              # Context is untrusted; print only the exact short allowlist after validation.
+              names = ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA', 'GITHUB_REF',
+                       'GITHUB_EVENT_NAME', 'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA',
+                       'GITHUB_REPOSITORY_ID', 'ISSUE872_HEAD_SHA', 'ISSUE872_BASE_SHA', 'ISSUE872_CHECK_RUN_ID')
+              context = {name: safe(environment[name]) for name in names if environment.get(name)}
+              output = {'note': 'unverified-fixture-characterization', 'claims': claims, 'context': context}
+              serialized = json.dumps(output, sort_keys=True, separators=(',', ':'))
+              if credential in serialized or result['value'] in serialized:
+                  raise Denied('sensitive output')
+              return output
+
+
+          def main():
+              try:
+                  opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+                  value = collect(os.environ, opener)
+                  print(json.dumps(value, sort_keys=True, separators=(',', ':')))
+              except Exception:
+                  # Exceptions may include tokens, request URLs or provider response bodies.
+                  print('Fixture OIDC characterization failed closed.')
+                  raise SystemExit(1) from None
+
+
+          if __name__ == '__main__':
+              main()
+          PYCODE
