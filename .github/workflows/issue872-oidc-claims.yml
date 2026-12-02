@@ -38,7 +38,7 @@ jobs:
           import json
           import os
           import re
-          from urllib import parse, request
+          from urllib import error as url_error, parse, request
 
 
           class Denied(ValueError):
@@ -54,6 +54,9 @@ jobs:
                     'ref', 'event_name', 'workflow_ref', 'workflow_sha', 'job_workflow_ref',
                     'job_workflow_sha', 'runner_environment', 'check_run_id')
           AUDIENCE = 'urn:issue872:fixture-oidc-claim-characterization:v1'
+          DIAGNOSTIC_CODES = frozenset(('endpoint', 'credential', 'request', 'response',
+                                        'claims', 'context', 'output', 'unexpected'))
+          _diagnostic_stage = 'unexpected'
 
 
           def unique(pairs):
@@ -100,28 +103,36 @@ jobs:
 
 
           def collect(environment, opener):
+              global _diagnostic_stage
+              _diagnostic_stage = 'endpoint'
               url = endpoint(environment['ACTIONS_ID_TOKEN_REQUEST_URL'])
+              _diagnostic_stage = 'credential'
               credential = environment['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
               if type(credential) is not str or not 0 < len(credential) <= 16384 or not re.fullmatch(r'[\x21-\x7e]+', credential):
                   raise Denied('invalid credential')
+              _diagnostic_stage = 'request'
               req = request.Request(url, method='GET', headers={'Authorization': 'Bearer ' + credential,
                                                                 'Accept': 'application/json'})
               with opener.open(req, timeout=10) as response:
                   if response.status != 200:
                       raise Denied('request failed')
                   body = response.read(65537)
+              _diagnostic_stage = 'response'
               if not 0 < len(body) <= 65536:
                   raise Denied('invalid response')
               result = json.loads(body.decode('utf-8'), object_pairs_hook=unique,
                                   parse_constant=lambda _: (_ for _ in ()).throw(Denied('invalid json')))
               if type(result) is not dict or type(result.get('value')) is not str:
                   raise Denied('invalid response')
+              _diagnostic_stage = 'claims'
               claims = decode(result['value'])
+              _diagnostic_stage = 'context'
               # Context is untrusted; print only the exact short allowlist after validation.
               names = ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA', 'GITHUB_REF',
                        'GITHUB_EVENT_NAME', 'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA',
                        'GITHUB_REPOSITORY_ID', 'ISSUE872_HEAD_SHA', 'ISSUE872_BASE_SHA', 'ISSUE872_CHECK_RUN_ID')
               context = {name: safe(environment[name]) for name in names if environment.get(name)}
+              _diagnostic_stage = 'output'
               output = {'note': 'unverified-fixture-characterization', 'claims': claims, 'context': context}
               serialized = json.dumps(output, sort_keys=True, separators=(',', ':'))
               if credential in serialized or result['value'] in serialized:
@@ -130,13 +141,21 @@ jobs:
 
 
           def main():
+              global _diagnostic_stage
+              _diagnostic_stage = 'unexpected'
               try:
                   opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
                   value = collect(os.environ, opener)
                   print(json.dumps(value, sort_keys=True, separators=(',', ':')))
-              except Exception:
-                  # Exceptions may include tokens, request URLs or provider response bodies.
-                  print('Fixture OIDC characterization failed closed.')
+              except Exception as exc:
+                  if isinstance(exc, url_error.HTTPError):
+                      try:
+                          exc.close()
+                      except Exception:
+                          pass
+                  # Never render exception text or values from request/response data.
+                  code = _diagnostic_stage if _diagnostic_stage in DIAGNOSTIC_CODES else 'unexpected'
+                  print('Fixture OIDC characterization failed closed: ' + code)
                   raise SystemExit(1) from None
 
 
