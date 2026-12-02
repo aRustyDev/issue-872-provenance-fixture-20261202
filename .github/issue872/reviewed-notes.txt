@@ -1,0 +1,1 @@
+Synthetic release notes for the #872 stage provenance fixture.
