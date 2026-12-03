@@ -5,8 +5,6 @@ on:
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize]
-  push:
-    branches: [main]
 
 permissions: {}
 
@@ -14,11 +12,27 @@ jobs:
   claim_mapping:
     if: >-
       ((vars.ISSUE872_CLAIMS_ENABLED == 'true' &&
-        ((github.event_name == 'push' && github.event.before == vars.ISSUE872_CLAIMS_BASE_SHA) ||
-         (github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.id == github.event.repository.id &&
-          format('{0}', github.event.number) == vars.ISSUE872_CLAIMS_PR &&
-          github.event.pull_request.head.sha == vars.ISSUE872_CLAIMS_HEAD_SHA))) ||
+        github.event_name == 'pull_request' &&
+        github.repository == 'aRustyDev/issue-872-provenance-fixture-20261202' &&
+        github.repository == vars.ISSUE872_CLAIMS_REPOSITORY &&
+        github.repository_id == '1480892150' &&
+        github.repository_id == vars.ISSUE872_CLAIMS_REPOSITORY_ID &&
+        github.event.repository.id == github.repository_id &&
+        github.event.pull_request.head.repo.id == github.event.repository.id &&
+        github.event.pull_request.base.repo.id == github.event.repository.id &&
+        vars.ISSUE872_CLAIMS_PR == '2' &&
+        format('{0}', github.event.number) == vars.ISSUE872_CLAIMS_PR &&
+        github.event.pull_request.base.ref == 'main' &&
+        github.event.pull_request.base.ref == vars.ISSUE872_CLAIMS_BASE_REF &&
+        github.event.pull_request.head.ref == vars.ISSUE872_CLAIMS_HEAD_REF &&
+        github.event.pull_request.head.sha == vars.ISSUE872_CLAIMS_HEAD_SHA &&
+        github.event.pull_request.base.sha == vars.ISSUE872_CLAIMS_BASE_SHA &&
+        github.ref == 'refs/pull/2/merge' &&
+        github.ref == vars.ISSUE872_CLAIMS_REF &&
+        github.sha == vars.ISSUE872_CLAIMS_MERGE_SHA &&
+        format('{0}', github.run_id) == vars.ISSUE872_CLAIMS_RUN_ID &&
+        vars.ISSUE872_CLAIMS_RUN_ATTEMPT == '2' &&
+        format('{0}', github.run_attempt) == vars.ISSUE872_CLAIMS_RUN_ATTEMPT) ||
        (vars.ISSUE872_DISPATCH_ENABLED == 'true' &&
         github.event_name == 'workflow_dispatch' &&
         github.repository_id == '1480892150' &&
@@ -30,6 +44,26 @@ jobs:
       id-token: write
     env:
       ISSUE872_CLAIMS_ENABLED: ${{ vars.ISSUE872_CLAIMS_ENABLED }}
+      ISSUE872_CLAIMS_REPOSITORY: ${{ vars.ISSUE872_CLAIMS_REPOSITORY }}
+      ISSUE872_CLAIMS_REPOSITORY_ID: ${{ vars.ISSUE872_CLAIMS_REPOSITORY_ID }}
+      ISSUE872_CLAIMS_PR: ${{ vars.ISSUE872_CLAIMS_PR }}
+      ISSUE872_CLAIMS_HEAD_REF: ${{ vars.ISSUE872_CLAIMS_HEAD_REF }}
+      ISSUE872_CLAIMS_BASE_REF: ${{ vars.ISSUE872_CLAIMS_BASE_REF }}
+      ISSUE872_CLAIMS_HEAD_SHA: ${{ vars.ISSUE872_CLAIMS_HEAD_SHA }}
+      ISSUE872_CLAIMS_BASE_SHA: ${{ vars.ISSUE872_CLAIMS_BASE_SHA }}
+      ISSUE872_CLAIMS_MERGE_SHA: ${{ vars.ISSUE872_CLAIMS_MERGE_SHA }}
+      ISSUE872_CLAIMS_REF: ${{ vars.ISSUE872_CLAIMS_REF }}
+      ISSUE872_CLAIMS_RUN_ID: ${{ vars.ISSUE872_CLAIMS_RUN_ID }}
+      ISSUE872_CLAIMS_RUN_ATTEMPT: ${{ vars.ISSUE872_CLAIMS_RUN_ATTEMPT }}
+      ISSUE872_EVENT_PR_NUMBER: ${{ github.event.number }}
+      ISSUE872_EVENT_REPOSITORY: ${{ github.event.repository.full_name }}
+      ISSUE872_EVENT_REPOSITORY_ID: ${{ github.event.repository.id }}
+      ISSUE872_EVENT_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+      ISSUE872_EVENT_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+      ISSUE872_EVENT_BASE_REPOSITORY: ${{ github.event.pull_request.base.repo.full_name }}
+      ISSUE872_EVENT_BASE_REPOSITORY_ID: ${{ github.event.pull_request.base.repo.id }}
+      ISSUE872_EVENT_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      ISSUE872_EVENT_BASE_REF: ${{ github.event.pull_request.base.ref }}
       ISSUE872_DISPATCH_ENABLED: ${{ vars.ISSUE872_DISPATCH_ENABLED }}
       ISSUE872_DISPATCH_MAIN_SHA: ${{ vars.ISSUE872_DISPATCH_MAIN_SHA }}
       ISSUE872_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -47,6 +81,7 @@ jobs:
           import json
           import os
           import re
+          import stat
           from urllib import error as url_error, parse, request
 
 
@@ -133,6 +168,84 @@ jobs:
               return {key: safe(data[key]) for key in FIELDS if key in data}
 
 
+          def read_pr_event(environment):
+              """Read one bounded, no-symlink runner event snapshot without logging it."""
+              event_path = environment.get('GITHUB_EVENT_PATH')
+              runner_temp = environment.get('RUNNER_TEMP')
+              if (type(runner_temp) is not str or not runner_temp.startswith('/')
+                      or os.path.normpath(runner_temp) != runner_temp
+                      or type(event_path) is not str
+                      or event_path != runner_temp + '/_github_workflow/event.json'
+                      or os.path.normpath(event_path) != event_path
+                      or any(not 32 < ord(char) < 127 for char in event_path)
+                      or not all(hasattr(os, name) for name in ('O_NOFOLLOW', 'O_DIRECTORY', 'O_NONBLOCK'))):
+                  raise Denied('fixture event denied')
+              parts = event_path.split('/')[1:]
+              if any(part in ('', '.', '..') for part in parts):
+                  raise Denied('fixture event denied')
+              directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+              try:
+                  for part in parts[:-1]:
+                      following = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                      os.close(directory)
+                      directory = following
+                  before_path = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+                  if not stat.S_ISREG(before_path.st_mode):
+                      raise Denied('fixture event denied')
+                  fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                  try:
+                      def snapshot(value):
+                          return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+                                  value.st_mtime_ns, value.st_ctime_ns)
+                      before = os.fstat(fd)
+                      if (not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 1048576
+                              or snapshot(before) != snapshot(before_path)):
+                          raise Denied('fixture event denied')
+                      raw = bytearray()
+                      while True:
+                          part = os.read(fd, min(65536, 1048577 - len(raw)))
+                          if not part:
+                              break
+                          raw.extend(part)
+                          if len(raw) > 1048576:
+                              raise Denied('fixture event denied')
+                      after = os.fstat(fd)
+                      after_path = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+                      if (len(raw) != before.st_size or snapshot(after) != snapshot(before)
+                              or snapshot(after_path) != snapshot(before)):
+                          raise Denied('fixture event denied')
+                  finally:
+                      os.close(fd)
+              finally:
+                  os.close(directory)
+              event = json.loads(bytes(raw).decode('utf-8'), object_pairs_hook=unique,
+                                 parse_constant=lambda _: (_ for _ in ()).throw(Denied('invalid event')))
+              if type(event) is not dict:
+                  raise Denied('fixture event denied')
+              return event
+
+
+          def verify_pr_event(event, repository, repository_id, head, base):
+              """Compare the event snapshot with fixed/pinned fixture metadata."""
+              try:
+                  pr = event['pull_request']
+                  root_repo = event['repository']
+                  head_record, base_record = pr['head'], pr['base']
+                  head_repo, base_repo = head_record['repo'], base_record['repo']
+                  if (event['action'] not in ('opened', 'reopened', 'synchronize')
+                          or type(event['number']) is not int or event['number'] != 2
+                          or type(pr['number']) is not int or pr['number'] != 2
+                          or any(type(item) is not dict for item in (pr, root_repo, head_record, base_record, head_repo, base_repo))
+                          or any(type(item.get('id')) is not int or str(item['id']) != repository_id
+                                 or item.get('full_name') != repository for item in (root_repo, head_repo, base_repo))
+                          or head_record['ref'] != 'codex/issue872-oidc-identity-probe'
+                          or base_record['ref'] != 'main'
+                          or head_record['sha'] != head or base_record['sha'] != base):
+                      raise Denied('fixture event denied')
+              except (KeyError, TypeError, ValueError):
+                  raise Denied('fixture event denied') from None
+
+
           def check_scope(environment):
               # GitHub's expression equality is case-insensitive. Repeat the dispatch
               # conditions as exact Python string checks before touching OIDC variables.
@@ -146,7 +259,48 @@ jobs:
                           or type(pin) is not str or re.fullmatch(r'[0-9a-f]{40}', pin) is None
                           or environment.get('GITHUB_SHA') != pin):
                       raise Denied('dispatch scope denied')
-              elif event not in ('pull_request', 'push') or environment.get('ISSUE872_CLAIMS_ENABLED') != 'true':
+              elif event == 'pull_request':
+                  repository = 'aRustyDev/issue-872-provenance-fixture-20261202'
+                  repository_id = '1480892150'
+                  expected_ref = 'refs/pull/2/merge'
+                  head = environment.get('ISSUE872_CLAIMS_HEAD_SHA')
+                  base = environment.get('ISSUE872_CLAIMS_BASE_SHA')
+                  merge = environment.get('ISSUE872_CLAIMS_MERGE_SHA')
+                  run_id = environment.get('ISSUE872_CLAIMS_RUN_ID')
+                  if (environment.get('ISSUE872_CLAIMS_ENABLED') != 'true'
+                          or environment.get('ISSUE872_CLAIMS_REPOSITORY') != repository
+                          or environment.get('GITHUB_REPOSITORY') != repository
+                          or environment.get('ISSUE872_EVENT_REPOSITORY') != repository
+                          or environment.get('ISSUE872_EVENT_HEAD_REPOSITORY') != repository
+                          or environment.get('ISSUE872_EVENT_BASE_REPOSITORY') != repository
+                          or environment.get('ISSUE872_CLAIMS_REPOSITORY_ID') != repository_id
+                          or environment.get('GITHUB_REPOSITORY_ID') != repository_id
+                          or environment.get('ISSUE872_EVENT_REPOSITORY_ID') != repository_id
+                          or environment.get('ISSUE872_EVENT_HEAD_REPOSITORY_ID') != repository_id
+                          or environment.get('ISSUE872_EVENT_BASE_REPOSITORY_ID') != repository_id
+                          or environment.get('ISSUE872_CLAIMS_PR') != '2'
+                          or environment.get('ISSUE872_EVENT_PR_NUMBER') != '2'
+                          or environment.get('ISSUE872_CLAIMS_BASE_REF') != 'main'
+                          or environment.get('ISSUE872_EVENT_BASE_REF') != 'main'
+                          or environment.get('ISSUE872_CLAIMS_HEAD_REF') != 'codex/issue872-oidc-identity-probe'
+                          or environment.get('ISSUE872_EVENT_HEAD_REF') != 'codex/issue872-oidc-identity-probe'
+                          or environment.get('ISSUE872_CLAIMS_REF') != expected_ref
+                          or environment.get('GITHUB_REF') != expected_ref
+                          or any(type(value) is not str or re.fullmatch(r'[0-9a-f]{40}', value) is None
+                                 for value in (head, base, merge))
+                          or len({head, base, merge}) != 3
+                          or environment.get('ISSUE872_HEAD_SHA') != head
+                          or environment.get('ISSUE872_BASE_SHA') != base
+                          or environment.get('GITHUB_SHA') != merge
+                          or type(run_id) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', run_id) is None
+                          or environment.get('GITHUB_RUN_ID') != run_id
+                          or environment.get('ISSUE872_CLAIMS_RUN_ATTEMPT') != '2'
+                          or environment.get('GITHUB_RUN_ATTEMPT') != '2'):
+                      raise Denied('fixture scope denied')
+                  # These are runner-provided bytes, not independently authenticated origin
+                  # or a substitute for the separately verified executed workflow graph.
+                  verify_pr_event(read_pr_event(environment), repository, repository_id, head, base)
+              else:
                   raise Denied('fixture scope denied')
 
 
