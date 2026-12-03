@@ -44,6 +44,18 @@ jobs:
                       and environment.get('GITHUB_SHA') == pin)
 
 
+          def is_actions_subdomain(host):
+              """Classify syntactically strict DNS names, without trusting the result."""
+              suffix = '.actions.githubusercontent.com'
+              if type(host) is not str or len(host) > 253 or not host.endswith(suffix):
+                  return False
+              prefix = host[:-len(suffix)]
+              if not prefix:
+                  return False
+              return all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) is not None
+                         for label in prefix.split('.'))
+
+
           def classify(raw):
               """Return only closed-set categories; never output input or exception data."""
               if raw is None:
@@ -52,6 +64,9 @@ jobs:
                   return {'status': 'invalid-type'}
               if len(raw) > 8192:
                   return {'status': 'too-long'}
+              # urlsplit strips some controls: do not classify a normalized lookalike.
+              if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+                  return {'status': 'malformed'}
               try:
                   parsed = parse.urlsplit(raw)
                   host = parsed.hostname
@@ -70,6 +85,8 @@ jobs:
                       host_category = 'pipelines'
                   elif host == 'vstoken.actions.githubusercontent.com':
                       host_category = 'vstoken'
+                  elif is_actions_subdomain(host):
+                      host_category = 'actions-subdomain'
                   elif host is None:
                       host_category = 'absent'
                   else:
