@@ -1,6 +1,7 @@
 name: Fixture OIDC claim characterization
 
 on:
+  workflow_dispatch:
   pull_request:
     branches: [main]
     types: [opened, reopened, synchronize]
@@ -12,17 +13,25 @@ permissions: {}
 jobs:
   claim_mapping:
     if: >-
-      vars.ISSUE872_CLAIMS_ENABLED == 'true' &&
-      ((github.event_name == 'push' && github.event.before == vars.ISSUE872_CLAIMS_BASE_SHA) ||
-       (github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.id == github.event.repository.id &&
-        format('{0}', github.event.number) == vars.ISSUE872_CLAIMS_PR &&
-        github.event.pull_request.head.sha == vars.ISSUE872_CLAIMS_HEAD_SHA))
+      ((vars.ISSUE872_CLAIMS_ENABLED == 'true' &&
+        ((github.event_name == 'push' && github.event.before == vars.ISSUE872_CLAIMS_BASE_SHA) ||
+         (github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.id == github.event.repository.id &&
+          format('{0}', github.event.number) == vars.ISSUE872_CLAIMS_PR &&
+          github.event.pull_request.head.sha == vars.ISSUE872_CLAIMS_HEAD_SHA))) ||
+       (vars.ISSUE872_DISPATCH_ENABLED == 'true' &&
+        github.event_name == 'workflow_dispatch' &&
+        github.repository_id == '1480892150' &&
+        github.ref == 'refs/heads/main' &&
+        github.sha == vars.ISSUE872_DISPATCH_MAIN_SHA))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       id-token: write
     env:
+      ISSUE872_CLAIMS_ENABLED: ${{ vars.ISSUE872_CLAIMS_ENABLED }}
+      ISSUE872_DISPATCH_ENABLED: ${{ vars.ISSUE872_DISPATCH_ENABLED }}
+      ISSUE872_DISPATCH_MAIN_SHA: ${{ vars.ISSUE872_DISPATCH_MAIN_SHA }}
       ISSUE872_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       ISSUE872_BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
@@ -54,7 +63,7 @@ jobs:
                     'ref', 'event_name', 'workflow_ref', 'workflow_sha', 'job_workflow_ref',
                     'job_workflow_sha', 'runner_environment', 'check_run_id')
           AUDIENCE = 'urn:issue872:fixture-oidc-claim-characterization:v1'
-          DIAGNOSTIC_CODES = frozenset(('endpoint', 'credential', 'request', 'response',
+          DIAGNOSTIC_CODES = frozenset(('scope', 'endpoint', 'credential', 'request', 'response',
                                         'claims', 'context', 'output', 'unexpected'))
           _diagnostic_stage = 'unexpected'
 
@@ -69,15 +78,37 @@ jobs:
 
 
           def endpoint(raw):
-              if type(raw) is not str or len(raw) > 8192:
+              # Fixture only: a matching DNS suffix is not independent endpoint custody.
+              if (type(raw) is not str or len(raw) > 8192
+                      or any(ord(char) <= 32 or ord(char) == 127 for char in raw)
+                      or '#' in raw):
                   raise Denied('invalid endpoint')
-              value = parse.urlsplit(raw)
-              host = value.hostname
-              if (value.scheme != 'https' or host != 'pipelines.actions.githubusercontent.com'
-                      or value.username is not None or value.password is not None or value.port not in (None, 443)
-                      or value.fragment or not value.path.startswith('/') or 'audience' in dict(parse.parse_qsl(value.query))):
-                  raise Denied('invalid endpoint')
-              return raw + ('&' if value.query else '?') + parse.urlencode({'audience': AUDIENCE})
+              try:
+                  value = parse.urlsplit(raw)
+                  host = value.hostname
+                  suffix = '.actions.githubusercontent.com'
+                  if (value.scheme != 'https' or type(host) is not str or len(host) > 253
+                          or not host.endswith(suffix) or not value.path.startswith('/')
+                          or value.username is not None or value.password is not None
+                          or value.port not in (None, 443)
+                          or value.netloc.lower() not in (host, host + ':443')):
+                      raise Denied('invalid endpoint')
+                  prefix = host[:-len(suffix)]
+                  if (not prefix or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                                            for label in prefix.split('.'))):
+                      raise Denied('invalid endpoint')
+                  # Include blank and duplicate parameters; reject case and encoded variants.
+                  if ';' in value.query or re.search(r'%(?![0-9a-fA-F]{2})', value.query):
+                      raise Denied('invalid endpoint')
+                  pairs = parse.parse_qsl(value.query, keep_blank_values=True, encoding='utf-8', errors='strict')
+                  if any(key.casefold() == 'audience' or any(char in key + val for char in '%;&=')
+                         or any(ord(char) <= 32 or ord(char) == 127 for char in key)
+                         or any(ord(char) < 32 or ord(char) == 127 for char in val)
+                         for key, val in pairs):
+                      raise Denied('invalid endpoint')
+              except (ValueError, UnicodeError):
+                  raise Denied('invalid endpoint') from None
+              return raw + ('&' if '?' in raw else '?') + parse.urlencode({'audience': AUDIENCE})
 
 
           def safe(value):
@@ -102,8 +133,27 @@ jobs:
               return {key: safe(data[key]) for key in FIELDS if key in data}
 
 
+          def check_scope(environment):
+              # GitHub's expression equality is case-insensitive. Repeat the dispatch
+              # conditions as exact Python string checks before touching OIDC variables.
+              event = environment.get('GITHUB_EVENT_NAME')
+              if event == 'workflow_dispatch':
+                  pin = environment.get('ISSUE872_DISPATCH_MAIN_SHA')
+                  if (environment.get('ISSUE872_DISPATCH_ENABLED') != 'true'
+                          or environment.get('GITHUB_REPOSITORY') != 'aRustyDev/issue-872-provenance-fixture-20261202'
+                          or environment.get('GITHUB_REPOSITORY_ID') != '1480892150'
+                          or environment.get('GITHUB_REF') != 'refs/heads/main'
+                          or type(pin) is not str or re.fullmatch(r'[0-9a-f]{40}', pin) is None
+                          or environment.get('GITHUB_SHA') != pin):
+                      raise Denied('dispatch scope denied')
+              elif event not in ('pull_request', 'push') or environment.get('ISSUE872_CLAIMS_ENABLED') != 'true':
+                  raise Denied('fixture scope denied')
+
+
           def collect(environment, opener):
               global _diagnostic_stage
+              _diagnostic_stage = 'scope'
+              check_scope(environment)
               _diagnostic_stage = 'endpoint'
               url = endpoint(environment['ACTIONS_ID_TOKEN_REQUEST_URL'])
               _diagnostic_stage = 'credential'
@@ -127,13 +177,48 @@ jobs:
               _diagnostic_stage = 'claims'
               claims = decode(result['value'])
               _diagnostic_stage = 'context'
-              # Context is untrusted; print only the exact short allowlist after validation.
+              # Runner context and decoded claims are unverified. Never print either;
+              # emit only fixed-key presence/equality categories for characterization.
               names = ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA', 'GITHUB_REF',
                        'GITHUB_EVENT_NAME', 'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA',
-                       'GITHUB_REPOSITORY_ID', 'ISSUE872_HEAD_SHA', 'ISSUE872_BASE_SHA', 'ISSUE872_CHECK_RUN_ID')
+                       'GITHUB_REPOSITORY_ID', 'GITHUB_REPOSITORY_OWNER_ID', 'RUNNER_ENVIRONMENT',
+                       'ISSUE872_HEAD_SHA', 'ISSUE872_BASE_SHA', 'ISSUE872_CHECK_RUN_ID')
               context = {name: safe(environment[name]) for name in names if environment.get(name)}
+              correspondence = {
+                  'repository_id': 'GITHUB_REPOSITORY_ID', 'repository_owner_id': 'GITHUB_REPOSITORY_OWNER_ID',
+                  'run_id': 'GITHUB_RUN_ID', 'run_attempt': 'GITHUB_RUN_ATTEMPT', 'sha': 'GITHUB_SHA',
+                  'ref': 'GITHUB_REF', 'event_name': 'GITHUB_EVENT_NAME', 'workflow_ref': 'GITHUB_WORKFLOW_REF',
+                  'workflow_sha': 'GITHUB_WORKFLOW_SHA', 'runner_environment': 'RUNNER_ENVIRONMENT',
+                  'check_run_id': 'ISSUE872_CHECK_RUN_ID',
+              }
+              def compare(claim_name, context_name):
+                  if claim_name not in claims:
+                      return 'claim-absent'
+                  if context_name not in context:
+                      return 'context-unavailable'
+                  return 'matches' if claims[claim_name] == context[context_name] else 'differs'
+              claim_status = {}
+              for key in FIELDS:
+                  if key not in claims:
+                      claim_status[key] = 'absent'
+                  elif key not in correspondence:
+                      claim_status[key] = 'present'
+                  else:
+                      claim_status[key] = compare(key, correspondence[key])
+              comparisons = {
+                  label: compare(claim_name, context_name)
+                  for label, claim_name, context_name in (
+                      ('sha_to_event_head', 'sha', 'ISSUE872_HEAD_SHA'),
+                      ('sha_to_event_base', 'sha', 'ISSUE872_BASE_SHA'),
+                      ('workflow_sha_to_event_head', 'workflow_sha', 'ISSUE872_HEAD_SHA'),
+                      ('workflow_sha_to_event_base', 'workflow_sha', 'ISSUE872_BASE_SHA'),
+                      ('job_workflow_sha_to_event_head', 'job_workflow_sha', 'ISSUE872_HEAD_SHA'),
+                      ('job_workflow_sha_to_event_base', 'job_workflow_sha', 'ISSUE872_BASE_SHA'))
+              }
               _diagnostic_stage = 'output'
-              output = {'note': 'unverified-fixture-characterization', 'claims': claims, 'context': context}
+              output = {'note': 'unverified-fixture-characterization-v2', 'claims': claim_status,
+                        'context_presence': {name: 'present' if name in context else 'absent' for name in names},
+                        'comparisons': comparisons}
               serialized = json.dumps(output, sort_keys=True, separators=(',', ':'))
               if credential in serialized or result['value'] in serialized:
                   raise Denied('sensitive output')

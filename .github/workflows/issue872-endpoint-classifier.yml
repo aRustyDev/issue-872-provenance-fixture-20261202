@@ -1,0 +1,122 @@
+name: Synthetic fixture endpoint classification
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  classify:
+    if: >-
+      vars.ISSUE872_ENDPOINT_ENABLED == 'true' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository_id == '1480892150' &&
+      github.ref == 'refs/heads/main' &&
+      github.sha == vars.ISSUE872_ENDPOINT_MAIN_SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    env:
+      ISSUE872_ENDPOINT_ENABLED: ${{ vars.ISSUE872_ENDPOINT_ENABLED }}
+      ISSUE872_ENDPOINT_MAIN_SHA: ${{ vars.ISSUE872_ENDPOINT_MAIN_SHA }}
+    steps:
+      - name: Classify endpoint structure without making a request
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYCODE'
+          """Synthetic fixture endpoint classification; no OIDC credential or request."""
+          import json
+          import os
+          import re
+          from urllib import parse
+
+
+          def scope_ok(environment):
+              pin = environment.get('ISSUE872_ENDPOINT_MAIN_SHA')
+              return (environment.get('ISSUE872_ENDPOINT_ENABLED') == 'true'
+                      and environment.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+                      and environment.get('GITHUB_REPOSITORY') == 'aRustyDev/issue-872-provenance-fixture-20261202'
+                      and environment.get('GITHUB_REPOSITORY_ID') == '1480892150'
+                      and environment.get('GITHUB_REF') == 'refs/heads/main'
+                      and type(pin) is str and re.fullmatch(r'[0-9a-f]{40}', pin) is not None
+                      and environment.get('GITHUB_SHA') == pin)
+
+
+          def is_actions_subdomain(host):
+              """Classify syntactically strict DNS names, without trusting the result."""
+              suffix = '.actions.githubusercontent.com'
+              if type(host) is not str or len(host) > 253 or not host.endswith(suffix):
+                  return False
+              prefix = host[:-len(suffix)]
+              if not prefix:
+                  return False
+              return all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) is not None
+                         for label in prefix.split('.'))
+
+
+          def classify(raw):
+              """Return only closed-set categories; never output input or exception data."""
+              if raw is None:
+                  return {'status': 'missing'}
+              if type(raw) is not str:
+                  return {'status': 'invalid-type'}
+              if len(raw) > 8192:
+                  return {'status': 'too-long'}
+              # urlsplit strips some controls: do not classify a normalized lookalike.
+              if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+                  return {'status': 'malformed'}
+              try:
+                  parsed = parse.urlsplit(raw)
+                  host = parsed.hostname
+                  userinfo = parsed.username is not None or parsed.password is not None
+                  try:
+                      port = parsed.port
+                      port_category = 'standard' if port in (None, 443) else 'other'
+                  except ValueError:
+                      port_category = 'invalid'
+                  pairs = parse.parse_qsl(parsed.query, keep_blank_values=True)
+                  audiences = [value for key, value in pairs if key == 'audience']
+                  original_audience = 'audience' in dict(parse.parse_qsl(parsed.query))
+                  audience = ('none' if not audiences else 'blank' if not any(audiences)
+                              else 'nonblank' if all(audiences) else 'mixed')
+                  if host == 'pipelines.actions.githubusercontent.com':
+                      host_category = 'pipelines'
+                  elif host == 'vstoken.actions.githubusercontent.com':
+                      host_category = 'vstoken'
+                  elif is_actions_subdomain(host):
+                      host_category = 'actions-subdomain'
+                  elif host is None:
+                      host_category = 'absent'
+                  else:
+                      host_category = 'other'
+                  return {'status': 'parsed', 'scheme': 'https' if parsed.scheme == 'https' else 'other',
+                          'host': host_category, 'userinfo': 'present' if userinfo else 'absent',
+                          'port': port_category, 'fragment': 'present' if parsed.fragment else 'absent',
+                          'path': 'absolute' if parsed.path.startswith('/') else 'missing',
+                          'audience': audience, 'original_audience_detected': 'yes' if original_audience else 'no'}
+              except (ValueError, UnicodeError):
+                  return {'status': 'malformed'}
+
+
+          def run(environment):
+              # No OIDC environment value is accessed until all exact dispatch pins match.
+              if not scope_ok(environment):
+                  return {'status': 'scope-denied'}
+              return classify(environment.get('ACTIONS_ID_TOKEN_REQUEST_URL'))
+
+
+          def main():
+              try:
+                  result = run(os.environ)
+                  print('Fixture endpoint classification: ' + json.dumps(result, sort_keys=True, separators=(',', ':')))
+              except Exception:
+                  # Never print exception details or values from runner-provided data.
+                  print('Fixture endpoint classification: unavailable')
+                  raise SystemExit(1) from None
+
+
+          if __name__ == '__main__':
+              main()
+          PYCODE
