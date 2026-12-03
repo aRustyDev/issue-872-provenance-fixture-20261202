@@ -26,7 +26,7 @@ jobs:
         github.event.pull_request.base.ref == vars.ISSUE872_CLAIMS_BASE_REF &&
         github.event.pull_request.head.ref == vars.ISSUE872_CLAIMS_HEAD_REF &&
         github.event.pull_request.head.sha == vars.ISSUE872_CLAIMS_HEAD_SHA &&
-        github.event.pull_request.base.sha == vars.ISSUE872_CLAIMS_BASE_SHA &&
+        github.event.pull_request.base.sha == vars.ISSUE872_PR_BASE_SHA &&
         github.ref == 'refs/pull/2/merge' &&
         github.ref == vars.ISSUE872_CLAIMS_REF &&
         github.sha == vars.ISSUE872_CLAIMS_MERGE_SHA &&
@@ -50,7 +50,7 @@ jobs:
       ISSUE872_CLAIMS_HEAD_REF: ${{ vars.ISSUE872_CLAIMS_HEAD_REF }}
       ISSUE872_CLAIMS_BASE_REF: ${{ vars.ISSUE872_CLAIMS_BASE_REF }}
       ISSUE872_CLAIMS_HEAD_SHA: ${{ vars.ISSUE872_CLAIMS_HEAD_SHA }}
-      ISSUE872_CLAIMS_BASE_SHA: ${{ vars.ISSUE872_CLAIMS_BASE_SHA }}
+      ISSUE872_PR_BASE_SHA: ${{ vars.ISSUE872_PR_BASE_SHA }}
       ISSUE872_CLAIMS_MERGE_SHA: ${{ vars.ISSUE872_CLAIMS_MERGE_SHA }}
       ISSUE872_CLAIMS_REF: ${{ vars.ISSUE872_CLAIMS_REF }}
       ISSUE872_CLAIMS_RUN_ID: ${{ vars.ISSUE872_CLAIMS_RUN_ID }}
@@ -264,7 +264,7 @@ jobs:
                   repository_id = '1480892150'
                   expected_ref = 'refs/pull/2/merge'
                   head = environment.get('ISSUE872_CLAIMS_HEAD_SHA')
-                  base = environment.get('ISSUE872_CLAIMS_BASE_SHA')
+                  base = environment.get('ISSUE872_PR_BASE_SHA')
                   merge = environment.get('ISSUE872_CLAIMS_MERGE_SHA')
                   run_id = environment.get('ISSUE872_CLAIMS_RUN_ID')
                   if (environment.get('ISSUE872_CLAIMS_ENABLED') != 'true'
