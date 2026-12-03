@@ -1,0 +1,100 @@
+name: Synthetic in-progress producer visibility
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  producer:
+    if: >-
+      vars.ISSUE872_VISIBILITY_ENABLED == 'true' &&
+      github.repository == 'aRustyDev/issue-872-provenance-fixture-20261202' &&
+      github.repository_id == '1480892150' &&
+      github.ref == 'refs/heads/main' &&
+      github.sha == vars.ISSUE872_VISIBILITY_COMMIT &&
+      format('{0}', github.run_attempt) == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Create synthetic bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import os, pathlib, re
+          e = os.environ
+          run_id = e.get('GITHUB_RUN_ID', '')
+          if (e.get('GITHUB_REPOSITORY') != 'aRustyDev/issue-872-provenance-fixture-20261202'
+                  or e.get('GITHUB_REPOSITORY_ID') != '1480892150'
+                  or e.get('GITHUB_REF') != 'refs/heads/main'
+                  or e.get('GITHUB_RUN_ATTEMPT') != '1'
+                  or re.fullmatch(r'[1-9][0-9]{0,19}', run_id) is None):
+              raise SystemExit('invalid fixture run identity')
+          payload = ('issue-872 synthetic visibility fixture v2\n'
+                     'repository_id=1480892150\n'
+                     'run_id=' + run_id + '\n'
+                     'attempt=1\n').encode('ascii')
+          with (pathlib.Path(e['RUNNER_TEMP']) / 'issue872-bundle.bin').open('xb') as stream:
+              stream.write(payload)
+          PY
+      - name: Upload synthetic bundle
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: issue872-visibility-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/issue872-bundle.bin
+          if-no-files-found: error
+          retention-days: 1
+      - name: Create synthetic predicate
+        shell: bash
+        env:
+          FIXTURE_WORKFLOW_ID: ${{ vars.ISSUE872_VISIBILITY_WORKFLOW_ID }}
+          FIXTURE_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          FIXTURE_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json, os, pathlib, re
+          e = os.environ
+          assert e['GITHUB_REPOSITORY'] == 'aRustyDev/issue-872-provenance-fixture-20261202'
+          assert e['GITHUB_REPOSITORY_ID'] == '1480892150'
+          assert e['GITHUB_REF'] == 'refs/heads/main'
+          assert e['GITHUB_RUN_ATTEMPT'] == '1'
+          for key in ('FIXTURE_WORKFLOW_ID', 'GITHUB_RUN_ID', 'FIXTURE_ARTIFACT_ID'):
+              assert re.fullmatch(r'[1-9][0-9]{0,19}', e[key])
+          assert re.fullmatch(r'[0-9a-f]{40}', e['GITHUB_SHA'])
+          raw_digest = e['FIXTURE_ARCHIVE_DIGEST'].removeprefix('sha256:')
+          assert re.fullmatch(r'[0-9a-f]{64}', raw_digest)
+          value = {
+              'repository': e['GITHUB_REPOSITORY'],
+              'repository_id': e['GITHUB_REPOSITORY_ID'],
+              'producer_workflow_id': e['FIXTURE_WORKFLOW_ID'],
+              'producer_run_id': e['GITHUB_RUN_ID'],
+              'producer_attempt': e['GITHUB_RUN_ATTEMPT'],
+              'source_sha': e['GITHUB_SHA'],
+              'artifact_id': e['FIXTURE_ARTIFACT_ID'],
+              'archive_sha256': 'sha256:' + raw_digest,
+          }
+          path = pathlib.Path(e['RUNNER_TEMP']) / 'issue872-predicate.json'
+          with path.open('x', encoding='utf-8') as stream:
+              json.dump(value, stream, sort_keys=True, separators=(',', ':'))
+          PY
+      - name: Attest synthetic bundle
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/issue872-bundle.bin
+          predicate-type: https://example.invalid/issue-872/in-progress-fixture/v1
+          predicate-path: ${{ runner.temp }}/issue872-predicate.json
+          show-summary: false
+      - name: Hold producer for observation
+        timeout-minutes: 7
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'Synthetic producer is holding for six minutes.'
+          sleep 360
