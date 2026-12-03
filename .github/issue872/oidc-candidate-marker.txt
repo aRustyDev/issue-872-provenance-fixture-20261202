@@ -1,0 +1,2 @@
+Synthetic candidate marker for issue 872 OIDC identity characterization.
+Diagnostic retry marker.
