@@ -78,15 +78,37 @@ jobs:
 
 
           def endpoint(raw):
-              if type(raw) is not str or len(raw) > 8192:
+              # Fixture only: a matching DNS suffix is not independent endpoint custody.
+              if (type(raw) is not str or len(raw) > 8192
+                      or any(ord(char) <= 32 or ord(char) == 127 for char in raw)
+                      or '#' in raw):
                   raise Denied('invalid endpoint')
-              value = parse.urlsplit(raw)
-              host = value.hostname
-              if (value.scheme != 'https' or host != 'pipelines.actions.githubusercontent.com'
-                      or value.username is not None or value.password is not None or value.port not in (None, 443)
-                      or value.fragment or not value.path.startswith('/') or 'audience' in dict(parse.parse_qsl(value.query))):
-                  raise Denied('invalid endpoint')
-              return raw + ('&' if value.query else '?') + parse.urlencode({'audience': AUDIENCE})
+              try:
+                  value = parse.urlsplit(raw)
+                  host = value.hostname
+                  suffix = '.actions.githubusercontent.com'
+                  if (value.scheme != 'https' or type(host) is not str or len(host) > 253
+                          or not host.endswith(suffix) or not value.path.startswith('/')
+                          or value.username is not None or value.password is not None
+                          or value.port not in (None, 443)
+                          or value.netloc.lower() not in (host, host + ':443')):
+                      raise Denied('invalid endpoint')
+                  prefix = host[:-len(suffix)]
+                  if (not prefix or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                                            for label in prefix.split('.'))):
+                      raise Denied('invalid endpoint')
+                  # Include blank and duplicate parameters; reject case and encoded variants.
+                  if ';' in value.query or re.search(r'%(?![0-9a-fA-F]{2})', value.query):
+                      raise Denied('invalid endpoint')
+                  pairs = parse.parse_qsl(value.query, keep_blank_values=True, encoding='utf-8', errors='strict')
+                  if any(key.casefold() == 'audience' or any(char in key + val for char in '%;&=')
+                         or any(ord(char) <= 32 or ord(char) == 127 for char in key)
+                         or any(ord(char) < 32 or ord(char) == 127 for char in val)
+                         for key, val in pairs):
+                      raise Denied('invalid endpoint')
+              except (ValueError, UnicodeError):
+                  raise Denied('invalid endpoint') from None
+              return raw + ('&' if '?' in raw else '?') + parse.urlencode({'audience': AUDIENCE})
 
 
           def safe(value):
@@ -155,13 +177,48 @@ jobs:
               _diagnostic_stage = 'claims'
               claims = decode(result['value'])
               _diagnostic_stage = 'context'
-              # Context is untrusted; print only the exact short allowlist after validation.
+              # Runner context and decoded claims are unverified. Never print either;
+              # emit only fixed-key presence/equality categories for characterization.
               names = ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA', 'GITHUB_REF',
                        'GITHUB_EVENT_NAME', 'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA',
-                       'GITHUB_REPOSITORY_ID', 'ISSUE872_HEAD_SHA', 'ISSUE872_BASE_SHA', 'ISSUE872_CHECK_RUN_ID')
+                       'GITHUB_REPOSITORY_ID', 'GITHUB_REPOSITORY_OWNER_ID', 'RUNNER_ENVIRONMENT',
+                       'ISSUE872_HEAD_SHA', 'ISSUE872_BASE_SHA', 'ISSUE872_CHECK_RUN_ID')
               context = {name: safe(environment[name]) for name in names if environment.get(name)}
+              correspondence = {
+                  'repository_id': 'GITHUB_REPOSITORY_ID', 'repository_owner_id': 'GITHUB_REPOSITORY_OWNER_ID',
+                  'run_id': 'GITHUB_RUN_ID', 'run_attempt': 'GITHUB_RUN_ATTEMPT', 'sha': 'GITHUB_SHA',
+                  'ref': 'GITHUB_REF', 'event_name': 'GITHUB_EVENT_NAME', 'workflow_ref': 'GITHUB_WORKFLOW_REF',
+                  'workflow_sha': 'GITHUB_WORKFLOW_SHA', 'runner_environment': 'RUNNER_ENVIRONMENT',
+                  'check_run_id': 'ISSUE872_CHECK_RUN_ID',
+              }
+              def compare(claim_name, context_name):
+                  if claim_name not in claims:
+                      return 'claim-absent'
+                  if context_name not in context:
+                      return 'context-unavailable'
+                  return 'matches' if claims[claim_name] == context[context_name] else 'differs'
+              claim_status = {}
+              for key in FIELDS:
+                  if key not in claims:
+                      claim_status[key] = 'absent'
+                  elif key not in correspondence:
+                      claim_status[key] = 'present'
+                  else:
+                      claim_status[key] = compare(key, correspondence[key])
+              comparisons = {
+                  label: compare(claim_name, context_name)
+                  for label, claim_name, context_name in (
+                      ('sha_to_event_head', 'sha', 'ISSUE872_HEAD_SHA'),
+                      ('sha_to_event_base', 'sha', 'ISSUE872_BASE_SHA'),
+                      ('workflow_sha_to_event_head', 'workflow_sha', 'ISSUE872_HEAD_SHA'),
+                      ('workflow_sha_to_event_base', 'workflow_sha', 'ISSUE872_BASE_SHA'),
+                      ('job_workflow_sha_to_event_head', 'job_workflow_sha', 'ISSUE872_HEAD_SHA'),
+                      ('job_workflow_sha_to_event_base', 'job_workflow_sha', 'ISSUE872_BASE_SHA'))
+              }
               _diagnostic_stage = 'output'
-              output = {'note': 'unverified-fixture-characterization', 'claims': claims, 'context': context}
+              output = {'note': 'unverified-fixture-characterization-v2', 'claims': claim_status,
+                        'context_presence': {name: 'present' if name in context else 'absent' for name in names},
+                        'comparisons': comparisons}
               serialized = json.dumps(output, sort_keys=True, separators=(',', ':'))
               if credential in serialized or result['value'] in serialized:
                   raise Denied('sensitive output')
