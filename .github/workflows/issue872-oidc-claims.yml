@@ -94,9 +94,11 @@ jobs:
                   return None
 
 
-          FIELDS = ('repository_id', 'repository_owner_id', 'run_id', 'run_attempt', 'sha',
-                    'ref', 'event_name', 'workflow_ref', 'workflow_sha', 'job_workflow_ref',
+          FIELDS = ('iss', 'aud', 'repository', 'repository_id', 'repository_owner_id',
+                    'run_id', 'run_attempt', 'sha', 'ref', 'event_name', 'base_ref', 'head_ref',
+                    'environment', 'workflow_ref', 'workflow_sha', 'job_workflow_ref',
                     'job_workflow_sha', 'runner_environment', 'check_run_id')
+          ISSUER = 'https://token.actions.githubusercontent.com'
           AUDIENCE = 'urn:issue872:fixture-oidc-claim-characterization:v1'
           DIAGNOSTIC_CODES = frozenset(('scope', 'endpoint', 'credential', 'request', 'response',
                                         'claims', 'context', 'output', 'unexpected'))
@@ -165,7 +167,9 @@ jobs:
                                 parse_constant=lambda _: (_ for _ in ()).throw(Denied('invalid json')))
               if type(data) is not dict:
                   raise Denied('invalid payload')
-              return {key: safe(data[key]) for key in FIELDS if key in data}
+              # GitHub may include empty ref claims; retain only their equality state.
+              return {key: ('' if key in ('head_ref', 'base_ref') and type(data[key]) is str and data[key] == ''
+                            else safe(data[key])) for key in FIELDS if key in data}
 
 
           def read_pr_event(environment):
@@ -335,13 +339,16 @@ jobs:
               # emit only fixed-key presence/equality categories for characterization.
               names = ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_SHA', 'GITHUB_REF',
                        'GITHUB_EVENT_NAME', 'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA',
-                       'GITHUB_REPOSITORY_ID', 'GITHUB_REPOSITORY_OWNER_ID', 'RUNNER_ENVIRONMENT',
-                       'ISSUE872_HEAD_SHA', 'ISSUE872_BASE_SHA', 'ISSUE872_CHECK_RUN_ID')
+                       'GITHUB_REPOSITORY', 'GITHUB_REPOSITORY_ID', 'GITHUB_REPOSITORY_OWNER_ID', 'RUNNER_ENVIRONMENT',
+                       'ISSUE872_HEAD_SHA', 'ISSUE872_BASE_SHA', 'ISSUE872_EVENT_HEAD_REF',
+                       'ISSUE872_EVENT_BASE_REF', 'ISSUE872_CHECK_RUN_ID')
               context = {name: safe(environment[name]) for name in names if environment.get(name)}
               correspondence = {
-                  'repository_id': 'GITHUB_REPOSITORY_ID', 'repository_owner_id': 'GITHUB_REPOSITORY_OWNER_ID',
+                  'repository': 'GITHUB_REPOSITORY', 'repository_id': 'GITHUB_REPOSITORY_ID',
+                  'repository_owner_id': 'GITHUB_REPOSITORY_OWNER_ID',
                   'run_id': 'GITHUB_RUN_ID', 'run_attempt': 'GITHUB_RUN_ATTEMPT', 'sha': 'GITHUB_SHA',
                   'ref': 'GITHUB_REF', 'event_name': 'GITHUB_EVENT_NAME', 'workflow_ref': 'GITHUB_WORKFLOW_REF',
+                  'head_ref': 'ISSUE872_EVENT_HEAD_REF', 'base_ref': 'ISSUE872_EVENT_BASE_REF',
                   'workflow_sha': 'GITHUB_WORKFLOW_SHA', 'runner_environment': 'RUNNER_ENVIRONMENT',
                   'check_run_id': 'ISSUE872_CHECK_RUN_ID',
               }
@@ -367,8 +374,16 @@ jobs:
                       ('workflow_sha_to_event_head', 'workflow_sha', 'ISSUE872_HEAD_SHA'),
                       ('workflow_sha_to_event_base', 'workflow_sha', 'ISSUE872_BASE_SHA'),
                       ('job_workflow_sha_to_event_head', 'job_workflow_sha', 'ISSUE872_HEAD_SHA'),
-                      ('job_workflow_sha_to_event_base', 'job_workflow_sha', 'ISSUE872_BASE_SHA'))
+                      ('job_workflow_sha_to_event_base', 'job_workflow_sha', 'ISSUE872_BASE_SHA'),
+                      ('workflow_sha_to_runner_sha', 'workflow_sha', 'GITHUB_SHA'),
+                      ('job_workflow_sha_to_runner_sha', 'job_workflow_sha', 'GITHUB_SHA'),
+                      ('job_workflow_ref_to_workflow_ref', 'job_workflow_ref', 'GITHUB_WORKFLOW_REF'))
               }
+              # Equality is observational only; neither JWT signature nor issuer is verified.
+              for key, field, expected in (('issuer_expected', 'iss', ISSUER),
+                                           ('audience_expected', 'aud', AUDIENCE)):
+                  comparisons[key] = ('claim-absent' if field not in claims
+                                      else 'matches' if claims[field] == expected else 'differs')
               _diagnostic_stage = 'output'
               output = {'note': 'unverified-fixture-characterization-v2', 'claims': claim_status,
                         'context_presence': {name: 'present' if name in context else 'absent' for name in names},
