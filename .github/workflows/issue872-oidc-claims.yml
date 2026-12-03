@@ -75,13 +75,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
+          ulimit -c 0
           python3 -I - <<'PYCODE'
-          """Unverified synthetic GitHub OIDC claim characterization, never authorization."""
+          """Fixture GitHub OIDC signature verification and fixed-category comparisons."""
           import base64
+          import hashlib
           import json
           import os
           import re
+          import ssl
           import stat
+          import subprocess
+          import time
           from urllib import error as url_error, parse, request
 
 
@@ -99,9 +105,9 @@ jobs:
                     'environment', 'workflow_ref', 'workflow_sha', 'job_workflow_ref',
                     'job_workflow_sha', 'runner_environment', 'check_run_id')
           ISSUER = 'https://token.actions.githubusercontent.com'
-          AUDIENCE = 'urn:issue872:fixture-oidc-claim-characterization:v1'
+          AUDIENCE = 'urn:issue872:fixture-verified-pr-identity:v1'
           DIAGNOSTIC_CODES = frozenset(('scope', 'endpoint', 'credential', 'request', 'response',
-                                        'claims', 'context', 'output', 'unexpected'))
+                                        'validator', 'claims', 'context', 'output', 'unexpected'))
           _diagnostic_stage = 'unexpected'
 
 
@@ -156,18 +162,72 @@ jobs:
               return value
 
 
+          VALIDATOR_SHA256 = '8e0402c1ee6b4fdb7b09fa09eed42c77851fd09aa2f683ea17f2c63557722b80'
+          VALIDATOR_SOURCE_B64 = 'IiIiVmFsaWRhdGUgR2l0SHViIEFjdGlvbnMgT0lEQyBKV1RzIHdpdGggYSBmaXhlZCBpc3N1ZXIgYW5kIEpXS1MgZW5kcG9pbnQuCgpUaGlzIGFkYXB0ZXIgaXMgbm90IHdpcmVkIGludG8gcmVsZWFzZSBhY3RpdmF0aW9uLiBUaGUgY2FsbGVyIHN1cHBsaWVzIGEgcmV2aWV3ZWQKZml4ZWQgYXVkaWVuY2UgYW5kIG11c3QgcXVhbGlmeSBpdHMgbmV0d29yaywgT3BlblNTTCBhbmQgZ3JhcGggaW50ZWdyYXRpb25zLgoiIiIKaW1wb3J0IGJhc2U2NAppbXBvcnQganNvbgppbXBvcnQgbWF0aAppbXBvcnQgb3MKaW1wb3J0IHJlCmltcG9ydCBzdWJwcm9jZXNzCmltcG9ydCB0ZW1wZmlsZQppbXBvcnQgdGltZQpmcm9tIHVybGxpYiBpbXBvcnQgcmVxdWVzdAoKSVNTVUVSID0gJ2h0dHBzOi8vdG9rZW4uYWN0aW9ucy5naXRodWJ1c2VyY29udGVudC5jb20nCkpXS1NfVVJMID0gSVNTVUVSICsgJy8ud2VsbC1rbm93bi9qd2tzJwpNQVhfVE9LRU4gPSAzMjc2OApNQVhfSldLUyA9IDI2MjE0NAoKCmNsYXNzIE9JRENEZW5pZWQoRXhjZXB0aW9uKToKICAgICIiIlRoZSB0b2tlbiBvciBpdHMgaW5kZXBlbmRlbnQgdmVyaWZpY2F0aW9uIGNvdWxkIG5vdCBiZSB0cnVzdGVkLiIiIgoKCmRlZiBfZGVueSgpOgogICAgcmFpc2UgT0lEQ0RlbmllZCgnR2l0SHViIE9JREMgdmFsaWRhdGlvbiBmYWlsZWQnKQoKCmRlZiBfdW5pcXVlKHBhaXJzKToKICAgIHJlc3VsdCA9IHt9CiAgICBmb3Iga2V5LCB2YWx1ZSBpbiBwYWlyczoKICAgICAgICBpZiBrZXkgaW4gcmVzdWx0OgogICAgICAgICAgICBfZGVueSgpCiAgICAgICAgcmVzdWx0W2tleV0gPSB2YWx1ZQogICAgcmV0dXJuIHJlc3VsdAoKCmRlZiBfanNvbihkYXRhKToKICAgIHRyeToKICAgICAgICB2YWx1ZSA9IGpzb24ubG9hZHMoZGF0YSwgb2JqZWN0X3BhaXJzX2hvb2s9X3VuaXF1ZSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgcGFyc2VfY29uc3RhbnQ9bGFtYmRhIF86IF9kZW55KCkpCiAgICBleGNlcHQgKFZhbHVlRXJyb3IsIFVuaWNvZGVFcnJvciwgVHlwZUVycm9yLCBSZWN1cnNpb25FcnJvcik6CiAgICAgICAgX2RlbnkoKQogICAgaWYgbm90IGlzaW5zdGFuY2UodmFsdWUsIGRpY3QpOgogICAgICAgIF9kZW55KCkKICAgIHJldHVybiB2YWx1ZQoKCmRlZiBfZGVjb2RlKHZhbHVlLCBtYXhpbXVtKToKICAgIGlmIChub3QgaXNpbnN0YW5jZSh2YWx1ZSwgc3RyKSBvciBub3QgdmFsdWUgb3IgbGVuKHZhbHVlKSA+IG1heGltdW0KICAgICAgICAgICAgb3Igbm90IHJlLmZ1bGxtYXRjaChyJ1tBLVphLXowLTlfLV0rJywgdmFsdWUpKToKICAgICAgICBfZGVueSgpCiAgICB0cnk6CiAgICAgICAgcmF3ID0gYmFzZTY0LnVybHNhZmVfYjY0ZGVjb2RlKHZhbHVlICsgJz0nICogKC1sZW4odmFsdWUpICUgNCkpCiAgICBleGNlcHQgKFZhbHVlRXJyb3IsIFR5cGVFcnJvcik6CiAgICAgICAgX2RlbnkoKQogICAgaWYgYmFzZTY0LnVybHNhZmVfYjY0ZW5jb2RlKHJhdykucnN0cmlwKGInPScpLmRlY29kZSgnYXNjaWknKSAhPSB2YWx1ZToKICAgICAgICBfZGVueSgpCiAgICByZXR1cm4gcmF3CgoKZGVmIF9sZW5ndGgobik6CiAgICBpZiBuIDwgMTI4OgogICAgICAgIHJldHVybiBieXRlcyhbbl0pCiAgICBiID0gbi50b19ieXRlcygobi5iaXRfbGVuZ3RoKCkgKyA3KSAvLyA4LCAnYmlnJykKICAgIHJldHVybiBieXRlcyhbMHg4MCB8IGxlbihiKV0pICsgYgoKCmRlZiBfZGVyX2ludGVnZXIodmFsdWUpOgogICAgaWYgdmFsdWVbMF0gJiAweDgwOgogICAgICAgIHZhbHVlID0gYidcMCcgKyB2YWx1ZQogICAgcmV0dXJuIGInXHgwMicgKyBfbGVuZ3RoKGxlbih2YWx1ZSkpICsgdmFsdWUKCgpkZWYgX3B1YmxpY19rZXkoa2V5KToKICAgICMgV3JhcCBhIFBLQ1MjMSBSU0EgcHVibGljIGtleSBpbiBTdWJqZWN0UHVibGljS2V5SW5mbyBmb3IgT3BlblNTTC4KICAgIG4gPSBfZGVjb2RlKGtleS5nZXQoJ24nKSwgMTAyNCkKICAgIGUgPSBfZGVjb2RlKGtleS5nZXQoJ2UnKSwgMTYpCiAgICBpZiAobm90IG4gb3IgblswXSA9PSAwIG9yIG5vdCBlIG9yIGVbMF0gPT0gMAogICAgICAgICAgICBvciBub3QgMjA0OCA8PSBpbnQuZnJvbV9ieXRlcyhuLCAnYmlnJykuYml0X2xlbmd0aCgpIDw9IDQwOTYKICAgICAgICAgICAgb3IgaW50LmZyb21fYnl0ZXMobiwgJ2JpZycpICUgMiA9PSAwIG9yIGludC5mcm9tX2J5dGVzKGUsICdiaWcnKSAhPSA2NTUzNyk6CiAgICAgICAgX2RlbnkoKQogICAgYm9keSA9IF9kZXJfaW50ZWdlcihuKSArIF9kZXJfaW50ZWdlcihlKQogICAgZGVyID0gYidceDMwJyArIF9sZW5ndGgobGVuKGJvZHkpKSArIGJvZHkKICAgIGFsZ29yaXRobSA9IGJ5dGVzLmZyb21oZXgoJzMwMGQwNjA5MmE4NjQ4ODZmNzBkMDEwMTAxMDUwMCcpCiAgICBiaXRzID0gYidceDAwJyArIGRlcgogICAgcGF5bG9hZCA9IGFsZ29yaXRobSArIGInXHgwMycgKyBfbGVuZ3RoKGxlbihiaXRzKSkgKyBiaXRzCiAgICBlbmNvZGVkID0gYmFzZTY0LmI2NGVuY29kZShiJ1x4MzAnICsgX2xlbmd0aChsZW4ocGF5bG9hZCkpICsgcGF5bG9hZCkuZGVjb2RlKCdhc2NpaScpCiAgICBsaW5lcyA9ICdcbicuam9pbihlbmNvZGVkW2k6aSArIDY0XSBmb3IgaSBpbiByYW5nZSgwLCBsZW4oZW5jb2RlZCksIDY0KSkKICAgIHJldHVybiAoJy0tLS0tQkVHSU4gUFVCTElDIEtFWS0tLS0tXG4nICsgbGluZXMgKyAnXG4tLS0tLUVORCBQVUJMSUMgS0VZLS0tLS1cbicpLmVuY29kZSgnYXNjaWknKQoKCmNsYXNzIF9Ob1JlZGlyZWN0KHJlcXVlc3QuSFRUUFJlZGlyZWN0SGFuZGxlcik6CiAgICBkZWYgcmVkaXJlY3RfcmVxdWVzdChzZWxmLCAqYXJncywgKiprd2FyZ3MpOgogICAgICAgIF9kZW55KCkKCgpkZWYgX2ZldGNoX2p3a3MoKToKICAgICMgTm8gZGlzY292ZXJ5IGRvY3VtZW50IG9yIHRva2VuIGhlYWRlciBjaG9vc2VzIGEga2V5IGVuZHBvaW50LiBUTFMgdXNlcwogICAgIyB0aGUgc3lzdGVtIHRydXN0IHN0b3JlIGFuZCByZWRpcmVjdHMgYXJlIGZvcmJpZGRlbi4KICAgIG9wZW5lciA9IHJlcXVlc3QuYnVpbGRfb3BlbmVyKF9Ob1JlZGlyZWN0KCkpCiAgICByZXEgPSByZXF1ZXN0LlJlcXVlc3QoSldLU19VUkwsIGhlYWRlcnM9eydBY2NlcHQnOiAnYXBwbGljYXRpb24vanNvbicsICdVc2VyLUFnZW50JzogJ3JlbGVhc2UtcG9saWN5LW9pZGMnfSkKICAgIHRyeToKICAgICAgICB3aXRoIG9wZW5lci5vcGVuKHJlcSwgdGltZW91dD0xMCkgYXMgcmVzcG9uc2U6CiAgICAgICAgICAgIGlmIHJlc3BvbnNlLnN0YXR1cyAhPSAyMDA6CiAgICAgICAgICAgICAgICBfZGVueSgpCiAgICAgICAgICAgIHJlc3VsdCA9IHJlc3BvbnNlLnJlYWQoTUFYX0pXS1MgKyAxKQogICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBleGM6CiAgICAgICAgcmFpc2UgT0lEQ0RlbmllZCgnR2l0SHViIE9JREMga2V5cyB1bmF2YWlsYWJsZScpIGZyb20gZXhjCiAgICBpZiBsZW4ocmVzdWx0KSA+IE1BWF9KV0tTOgogICAgICAgIF9kZW55KCkKICAgIHJldHVybiByZXN1bHQKCgpjbGFzcyBHaXRIdWJPSURDVmFsaWRhdG9yOgogICAgIiIiQ2FsbGFibGUgYWRhcHRlciBmb3IgZ3JhcGggZXZpZGVuY2U7IGNvbmZpZ3VyZWQgc29sZWx5IGJ5IHRoZSBob3N0LgoKICAgIGBmZXRjaF9qd2tzYCBhbmQgYG9wZW5zc2xgIGFyZSB0cnVzdGVkIGhvc3QgZGVwZW5kZW5jaWVzLCBub3QgcmVxdWVzdGVyCiAgICBpbnB1dHMuIERlZmF1bHRzIGZldGNoIHRoZSBmaXhlZCBwdWJsaWMgR2l0SHViIGVuZHBvaW50IGFuZCBpbnZva2UgdGhlCiAgICBzeXN0ZW0gT3BlblNTTC4gTm8ga2V5IG9yIEpXVCByZXNwb25zZSBpcyBjYWNoZWQgb3IgbG9nZ2VkLgogICAgIiIiCiAgICBkZWYgX19pbml0X18oc2VsZiwgYXVkaWVuY2UsICosIGZldGNoX2p3a3M9X2ZldGNoX2p3a3MsIG9wZW5zc2w9Jy91c3IvYmluL29wZW5zc2wnLCBjbG9jaz10aW1lLnRpbWUpOgogICAgICAgIGlmIChub3QgaXNpbnN0YW5jZShhdWRpZW5jZSwgc3RyKSBvciBub3QgYXVkaWVuY2Ugb3IgbGVuKGF1ZGllbmNlKSA+IDEwMjQKICAgICAgICAgICAgICAgIG9yIG5vdCBjYWxsYWJsZShmZXRjaF9qd2tzKSBvciBub3QgY2FsbGFibGUoY2xvY2spCiAgICAgICAgICAgICAgICBvciBub3QgaXNpbnN0YW5jZShvcGVuc3NsLCBzdHIpIG9yIG5vdCBvcy5wYXRoLmlzYWJzKG9wZW5zc2wpKToKICAgICAgICAgICAgX2RlbnkoKQogICAgICAgIHNlbGYuYXVkaWVuY2UgPSBhdWRpZW5jZQogICAgICAgIHNlbGYuZmV0Y2hfandrcyA9IGZldGNoX2p3a3MKICAgICAgICBzZWxmLm9wZW5zc2wgPSBvcGVuc3NsCiAgICAgICAgc2VsZi5jbG9jayA9IGNsb2NrCgogICAgZGVmIF9fY2FsbF9fKHNlbGYsIHRva2VuLCBpc3N1ZXIsIGF1ZGllbmNlKToKICAgICAgICB0cnk6CiAgICAgICAgICAgIHJldHVybiBzZWxmLl92ZXJpZnkodG9rZW4sIGlzc3VlciwgYXVkaWVuY2UpCiAgICAgICAgZXhjZXB0IE9JRENEZW5pZWQ6CiAgICAgICAgICAgIHJhaXNlCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBleGM6CiAgICAgICAgICAgIHJhaXNlIE9JRENEZW5pZWQoJ0dpdEh1YiBPSURDIHZhbGlkYXRpb24gZmFpbGVkJykgZnJvbSBleGMKCiAgICBkZWYgX3ZlcmlmeShzZWxmLCB0b2tlbiwgaXNzdWVyLCBhdWRpZW5jZSk6CiAgICAgICAgaWYgKGlzc3VlciAhPSBJU1NVRVIgb3IgYXVkaWVuY2UgIT0gc2VsZi5hdWRpZW5jZSBvciBub3QgaXNpbnN0YW5jZSh0b2tlbiwgc3RyKQogICAgICAgICAgICAgICAgb3IgbGVuKHRva2VuKSA+IE1BWF9UT0tFTiBvciB0b2tlbi5jb3VudCgnLicpICE9IDIpOgogICAgICAgICAgICBfZGVueSgpCiAgICAgICAgZW5jb2RlZF9oZWFkZXIsIGVuY29kZWRfY2xhaW1zLCBlbmNvZGVkX3NpZ25hdHVyZSA9IHRva2VuLnNwbGl0KCcuJykKICAgICAgICBoZWFkZXIgPSBfanNvbihfZGVjb2RlKGVuY29kZWRfaGVhZGVyLCA0MDk2KSkKICAgICAgICBjbGFpbXMgPSBfanNvbihfZGVjb2RlKGVuY29kZWRfY2xhaW1zLCAyNDU3NikpCiAgICAgICAgc2lnbmF0dXJlID0gX2RlY29kZShlbmNvZGVkX3NpZ25hdHVyZSwgMTAyNCkKICAgICAgICBraWQgPSBoZWFkZXIuZ2V0KCdraWQnKQogICAgICAgIGlmIChzZXQoaGVhZGVyKSAtIHsnYWxnJywgJ2tpZCcsICd0eXAnLCAneDV0J30gb3IgaGVhZGVyLmdldCgnYWxnJykgIT0gJ1JTMjU2JwogICAgICAgICAgICAgICAgb3IgaGVhZGVyLmdldCgndHlwJywgJ0pXVCcpICE9ICdKV1QnIG9yIG5vdCBpc2luc3RhbmNlKGtpZCwgc3RyKQogICAgICAgICAgICAgICAgb3Igbm90IHJlLmZ1bGxtYXRjaChyJ1tBLVphLXowLTlfLi1dezEsMjU2fScsIGtpZCkpOgogICAgICAgICAgICBfZGVueSgpCiAgICAgICAgdGh1bWJwcmludCA9IGhlYWRlci5nZXQoJ3g1dCcpCiAgICAgICAgaWYgJ3g1dCcgaW4gaGVhZGVyIGFuZCBsZW4oX2RlY29kZSh0aHVtYnByaW50LCAyNykpICE9IDIwOgogICAgICAgICAgICBfZGVueSgpCiAgICAgICAgZGF0YSA9IHNlbGYuZmV0Y2hfandrcygpCiAgICAgICAgaWYgbm90IGlzaW5zdGFuY2UoZGF0YSwgYnl0ZXMpIG9yIGxlbihkYXRhKSA+IE1BWF9KV0tTOgogICAgICAgICAgICBfZGVueSgpCiAgICAgICAgandrcyA9IF9qc29uKGRhdGEpCiAgICAgICAga2V5cyA9IGp3a3MuZ2V0KCdrZXlzJykKICAgICAgICBpZiBub3QgaXNpbnN0YW5jZShrZXlzLCBsaXN0KSBvciBub3QgMSA8PSBsZW4oa2V5cykgPD0gMTI4OgogICAgICAgICAgICBfZGVueSgpCiAgICAgICAgY2FuZGlkYXRlcyA9IFtrIGZvciBrIGluIGtleXMgaWYgaXNpbnN0YW5jZShrLCBkaWN0KSBhbmQgay5nZXQoJ2tpZCcpID09IGtpZF0KICAgICAgICBpZiBsZW4oY2FuZGlkYXRlcykgIT0gMToKICAgICAgICAgICAgX2RlbnkoKQogICAgICAgIGtleSA9IGNhbmRpZGF0ZXNbMF0KICAgICAgICBpZiAoa2V5LmdldCgna3R5JykgIT0gJ1JTQScgb3Iga2V5LmdldCgnYWxnJykgIT0gJ1JTMjU2JyBvciBrZXkuZ2V0KCd1c2UnKSAhPSAnc2lnJwogICAgICAgICAgICAgICAgb3IgYW55KGsgaW4ga2V5IGZvciBrIGluICgnZCcsICdwJywgJ3EnLCAnZHAnLCAnZHEnLCAncWknLCAnb3RoJykpCiAgICAgICAgICAgICAgICBvciAoJ2tleV9vcHMnIGluIGtleSBhbmQga2V5WydrZXlfb3BzJ10gIT0gWyd2ZXJpZnknXSkKICAgICAgICAgICAgICAgIG9yICh0aHVtYnByaW50IGlzIG5vdCBOb25lIGFuZCAneDV0JyBpbiBrZXkgYW5kIGtleVsneDV0J10gIT0gdGh1bWJwcmludCkpOgogICAgICAgICAgICBfZGVueSgpCiAgICAgICAgcHVibGljX2tleSA9IF9wdWJsaWNfa2V5KGtleSkKICAgICAgICBzZWxmLl92ZXJpZnlfc2lnbmF0dXJlKHB1YmxpY19rZXksIHNpZ25hdHVyZSwgKGVuY29kZWRfaGVhZGVyICsgJy4nICsgZW5jb2RlZF9jbGFpbXMpLmVuY29kZSgnYXNjaWknKSkKICAgICAgICBub3cgPSBzZWxmLmNsb2NrKCkKICAgICAgICBpZiAodHlwZShub3cpIG5vdCBpbiAoaW50LCBmbG9hdCkgb3Igbm90IG1hdGguaXNmaW5pdGUobm93KQogICAgICAgICAgICAgICAgb3IgY2xhaW1zLmdldCgnaXNzJykgIT0gSVNTVUVSIG9yIGNsYWltcy5nZXQoJ2F1ZCcpICE9IHNlbGYuYXVkaWVuY2UKICAgICAgICAgICAgICAgIG9yIGFueSh0eXBlKGNsYWltcy5nZXQoaykpIGlzIG5vdCBpbnQgZm9yIGsgaW4gKCdpYXQnLCAnbmJmJywgJ2V4cCcpKQogICAgICAgICAgICAgICAgb3Igbm90IGNsYWltc1snaWF0J10gPD0gbm93IG9yIG5vdCBjbGFpbXNbJ25iZiddIDw9IG5vdyA8IGNsYWltc1snZXhwJ10KICAgICAgICAgICAgICAgIG9yIGNsYWltc1snbmJmJ10gPiBjbGFpbXNbJ2V4cCddIG9yIGNsYWltc1snaWF0J10gPj0gY2xhaW1zWydleHAnXQogICAgICAgICAgICAgICAgb3IgY2xhaW1zWydleHAnXSAtIGNsYWltc1snaWF0J10gPiA2MDApOgogICAgICAgICAgICBfZGVueSgpCiAgICAgICAgcmV0dXJuIGNsYWltcwoKICAgIGRlZiBfdmVyaWZ5X3NpZ25hdHVyZShzZWxmLCBwdWJsaWNfa2V5LCBzaWduYXR1cmUsIHNpZ25lZCk6CiAgICAgICAgdHJ5OgogICAgICAgICAgICB3aXRoIHRlbXBmaWxlLlRlbXBvcmFyeURpcmVjdG9yeShwcmVmaXg9J2dpdGh1Yi1vaWRjLScpIGFzIGRpcmVjdG9yeToKICAgICAgICAgICAgICAgIGtleV9wYXRoID0gb3MucGF0aC5qb2luKGRpcmVjdG9yeSwgJ2tleS5wZW0nKQogICAgICAgICAgICAgICAgc2lnbmF0dXJlX3BhdGggPSBvcy5wYXRoLmpvaW4oZGlyZWN0b3J5LCAnc2lnbmF0dXJlJykKICAgICAgICAgICAgICAgIGZvciBwYXRoLCBkYXRhIGluICgoa2V5X3BhdGgsIHB1YmxpY19rZXkpLCAoc2lnbmF0dXJlX3BhdGgsIHNpZ25hdHVyZSkpOgogICAgICAgICAgICAgICAgICAgIGZkID0gb3Mub3BlbihwYXRoLCBvcy5PX0NSRUFUIHwgb3MuT19FWENMIHwgb3MuT19XUk9OTFksIDBvNjAwKQogICAgICAgICAgICAgICAgICAgIHdpdGggb3MuZmRvcGVuKGZkLCAnd2InKSBhcyBzdHJlYW06CiAgICAgICAgICAgICAgICAgICAgICAgIHN0cmVhbS53cml0ZShkYXRhKQogICAgICAgICAgICAgICAgcmVzdWx0ID0gc3VicHJvY2Vzcy5ydW4oW3NlbGYub3BlbnNzbCwgJ2Rnc3QnLCAnLXNoYTI1NicsICctdmVyaWZ5Jywga2V5X3BhdGgsCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgJy1zaWduYXR1cmUnLCBzaWduYXR1cmVfcGF0aF0sIGlucHV0PXNpZ25lZCwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHN0ZG91dD1zdWJwcm9jZXNzLkRFVk5VTEwsIHN0ZGVycj1zdWJwcm9jZXNzLkRFVk5VTEwsCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICB0aW1lb3V0PTEwLCBjaGVjaz1GYWxzZSkKICAgICAgICAgICAgaWYgcmVzdWx0LnJldHVybmNvZGUgIT0gMDoKICAgICAgICAgICAgICAgIF9kZW55KCkKICAgICAgICBleGNlcHQgKE9TRXJyb3IsIHN1YnByb2Nlc3MuU3VicHJvY2Vzc0Vycm9yKSBhcyBleGM6CiAgICAgICAgICAgIHJhaXNlIE9JRENEZW5pZWQoJ0dpdEh1YiBPSURDIHNpZ25hdHVyZSB2ZXJpZmljYXRpb24gdW5hdmFpbGFibGUnKSBmcm9tIGV4Ywo='
+          JWKS_URL = 'https://token.actions.githubusercontent.com/.well-known/jwks'
+          CA_FILE = '/etc/ssl/certs/ca-certificates.crt'
+
+
+          class FixtureOpenSSL:
+              """Give the pinned validator an OpenSSL child without runner secrets."""
+              DEVNULL = subprocess.DEVNULL
+              SubprocessError = subprocess.SubprocessError
+
+              def run(self, args, **kwargs):
+                  if type(args) is not list or not args or args[0] != '/usr/bin/openssl' or 'env' in kwargs:
+                      raise Denied('openssl invocation denied')
+                  return subprocess.run(args, env={'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}, **kwargs)
+
+
+          def load_pinned_validator():
+              source = base64.b64decode(VALIDATOR_SOURCE_B64, validate=True)
+              if hashlib.sha256(source).hexdigest() != VALIDATOR_SHA256:
+                  raise Denied('validator pin denied')
+              namespace = {'__name__': 'fixture_pinned_oidc_validator'}
+              exec(compile(source, '<fixture-pinned-oidc-validator>', 'exec'), namespace)
+              if namespace.get('ISSUER') != ISSUER or namespace.get('JWKS_URL') != JWKS_URL:
+                  raise Denied('validator configuration denied')
+              # Replace only the loaded module's dependency, not global subprocess state.
+              namespace['subprocess'] = FixtureOpenSSL()
+              return namespace
+
+
+          def github_tls_context():
+              # A fixed system CA path avoids trusting environment-provided CA overrides.
+              context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+              context.load_verify_locations(cafile=CA_FILE)
+              if context.verify_mode != ssl.CERT_REQUIRED or context.check_hostname is not True:
+                  raise Denied('TLS configuration denied')
+              return context
+
+
+          def fetch_pinned_jwks():
+              # Never consult proxy settings or URL/token-supplied key locations.
+              opener = request.build_opener(request.ProxyHandler({}), NoRedirect(),
+                                            request.HTTPSHandler(context=github_tls_context()))
+              req = request.Request(JWKS_URL, headers={'Accept': 'application/json'})
+              with opener.open(req, timeout=10) as response:
+                  if response.status != 200:
+                      raise Denied('keys unavailable')
+                  body = response.read(262145)
+              if type(body) is not bytes or not 0 < len(body) <= 262144:
+                  raise Denied('keys unavailable')
+              return body
+
+
+          def verified_decode(token, *, clock=None):
+              namespace = load_pinned_validator()
+              validator = namespace['GitHubOIDCValidator'](AUDIENCE, fetch_jwks=fetch_pinned_jwks,
+                                                          openssl='/usr/bin/openssl',
+                                                          clock=time.time if clock is None else clock)
+              return validator(token, ISSUER, AUDIENCE)
+
+
           def decode(token):
-              if type(token) is not str or len(token) > 32768:
-                  raise Denied('invalid token')
-              parts = token.split('.')
-              if len(parts) != 3 or any(not part for part in parts):
-                  raise Denied('invalid token')
-              raw = base64.b64decode(parts[1] + '=' * (-len(parts[1]) % 4), altchars=b'-_', validate=True)
-              data = json.loads(raw.decode('utf-8'), object_pairs_hook=unique,
-                                parse_constant=lambda _: (_ for _ in ()).throw(Denied('invalid json')))
+              data = verified_decode(token)
               if type(data) is not dict:
-                  raise Denied('invalid payload')
-              # GitHub may include empty ref claims; retain only their equality state.
+                  raise Denied('invalid verified payload')
+              # Only return comparisons; the calling code never logs raw claims.
               return {key: ('' if key in ('head_ref', 'base_ref') and type(data[key]) is str and data[key] == ''
                             else safe(data[key])) for key in FIELDS if key in data}
 
@@ -312,6 +372,10 @@ jobs:
               global _diagnostic_stage
               _diagnostic_stage = 'scope'
               check_scope(environment)
+              _diagnostic_stage = 'validator'
+              load_pinned_validator()
+              if any(environment.get(name) is not None for name in ('SSLKEYLOGFILE', 'OPENSSL_CONF', 'OPENSSL_MODULES', 'LD_PRELOAD', 'LD_LIBRARY_PATH')):
+                  raise Denied('unsafe environment')
               _diagnostic_stage = 'endpoint'
               url = endpoint(environment['ACTIONS_ID_TOKEN_REQUEST_URL'])
               _diagnostic_stage = 'credential'
@@ -379,13 +443,13 @@ jobs:
                       ('job_workflow_sha_to_runner_sha', 'job_workflow_sha', 'GITHUB_SHA'),
                       ('job_workflow_ref_to_workflow_ref', 'job_workflow_ref', 'GITHUB_WORKFLOW_REF'))
               }
-              # Equality is observational only; neither JWT signature nor issuer is verified.
+              # The JWT signature and issuer/audience were verified; runner context remains independently untrusted.
               for key, field, expected in (('issuer_expected', 'iss', ISSUER),
                                            ('audience_expected', 'aud', AUDIENCE)):
                   comparisons[key] = ('claim-absent' if field not in claims
                                       else 'matches' if claims[field] == expected else 'differs')
               _diagnostic_stage = 'output'
-              output = {'note': 'unverified-fixture-characterization-v2', 'claims': claim_status,
+              output = {'note': 'verified-fixture-characterization-v1', 'claims': claim_status,
                         'context_presence': {name: 'present' if name in context else 'absent' for name in names},
                         'comparisons': comparisons}
               serialized = json.dumps(output, sort_keys=True, separators=(',', ':'))
@@ -398,7 +462,8 @@ jobs:
               global _diagnostic_stage
               _diagnostic_stage = 'unexpected'
               try:
-                  opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+                  opener = request.build_opener(request.ProxyHandler({}), NoRedirect(),
+                                                request.HTTPSHandler(context=github_tls_context()))
                   value = collect(os.environ, opener)
                   print(json.dumps(value, sort_keys=True, separators=(',', ':')))
               except Exception as exc:
